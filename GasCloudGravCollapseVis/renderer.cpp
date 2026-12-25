@@ -164,9 +164,9 @@ uniform int u_point_size;
 out vec3 vertex_color;
 void main()
 {
-    gl_Position = u_mvp * vec4(in_position, 1.0);
-    gl_PointSize = float(u_point_size);
-    vertex_color = in_color;
+	gl_Position = u_mvp * vec4(in_position, 1.0);
+	gl_PointSize = float(u_point_size);
+	vertex_color = in_color;
 }
 )glsl";
 	static constexpr const char* fragment_source = R"glsl(
@@ -176,16 +176,16 @@ uniform int u_round_points;
 out vec4 out_color;
 void main()
 {
-    float alpha = 1.0;
-    if (u_round_points != 0)
-    {
-        vec2 centered = gl_PointCoord * 2.0 - 1.0;
-        float radius2 = dot(centered, centered);
-        if (radius2 > 1.0)
-            discard;
-        alpha = 1.0 - smoothstep(0.55, 1.0, radius2);
-    }
-    out_color = vec4(vertex_color, alpha);
+	float alpha = 1.0;
+	if (u_round_points != 0)
+	{
+		vec2 centered = gl_PointCoord * 2.0 - 1.0;
+		float radius2 = dot(centered, centered);
+		if (radius2 > 1.0)
+			discard;
+		alpha = 1.0 - smoothstep(0.55, 1.0, radius2);
+	}
+	out_color = vec4(vertex_color, alpha);
 }
 )glsl";
 	const GLuint vertex = compile_shader(GL_VERTEX_SHADER, vertex_source);
