@@ -3196,6 +3196,7 @@ struct SPHAdapter : FieldAdapter
 		if (!gep)
 			return;
 		std::lock_guard<std::mutex> guard(gep->pre_swap);
+		const bool show_visits = gep->flickering.load(std::memory_order_relaxed);
 		if (ext_draw)
 		{
 			DrawSampledGrid();
@@ -3210,7 +3211,8 @@ struct SPHAdapter : FieldAdapter
 					extra_flare,
 					edge_drawer,
 					point_drawer,
-					true);
+					true,
+					show_visits);
 		}
 		else
 			gep->current.draw(
@@ -3223,7 +3225,8 @@ struct SPHAdapter : FieldAdapter
 				extra_flare,
 				edge_drawer,
 				point_drawer,
-				false);
+				false,
+				show_visits);
 	}
 	BIT MouseHandler(float mx, float my, CHAR Button, CHAR State) override
 	{
@@ -4004,6 +4007,37 @@ int RunNumericalSelfTests()
 			a.cfl_time == b.cfl_time;
 	}
 	check(same_step, "parallel subtrees produce the same particle updates as serial traversal");
+
+	// Stop between tasks so the progress check does not depend on frame timing.
+	auto highlighted_leaves = [&]()
+	{
+		quad_tree::visit_cursor visits;
+		uint32_t count = 0;
+		vecnode stack{cloud.current.root_node};
+		while (!stack.empty())
+		{
+			const node* cell = stack.back();
+			stack.pop_back();
+			if (visits.advance(*cell) && !cell->particles_count_in_subtrees)
+				++count;
+			for (node* child : cell->children)
+				if (child)
+					stack.push_back(child);
+		}
+		return count;
+	};
+	const bool initially_clear = highlighted_leaves() == 0;
+	node* task = cloud._subdivision_roots.front();
+	cloud.iterate_subtree(task, true);
+	const bool partial = highlighted_leaves() == grav_eq_processor::subtree_particle_count(task);
+	cloud.flickering = true;
+	cloud.compute_updates(true);
+	const bool complete = highlighted_leaves() == serial.size();
+	cloud.rebuild_tree();
+	cloud.finish_iteration();
+	cloud.prepare_iteration();
+	check(initially_clear && partial && complete && highlighted_leaves() == 0,
+		"visit highlights follow completed subtrees and reset on the next tree");
 
 	particle approaching_a({-0.25f, 0.f}, {0.5f, 0.f}, {}, 2.f, 1.f, 1.f);
 	particle approaching_b({0.25f, 0.f}, {-0.5f, 0.f}, {}, 3.f, 1.5f, 2.f);

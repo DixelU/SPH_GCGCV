@@ -151,7 +151,6 @@ struct particle
 #ifdef is_variable_timestep
 	current_float_t cfl_time;
 #endif
-	bool visited;
 	particle(point position = {0.f, 0.f}, point velocity = {0.f, 0.f}, point acceleration = {0.f, 0.f}, current_float_t part_mass = 0., current_float_t radius = 0., current_float_t energy = 0., int amount_of_interactions = 1
 #ifdef is_variable_timestep
 		, current_float_t cfl_time = 10
@@ -162,7 +161,6 @@ struct particle
 		, cfl_time(cfl_time)
 #endif
 	{
-		visited = false;
 	}
 	inline bool operator==(const particle& prt) const
 	{
@@ -233,6 +231,9 @@ struct node
 	uint32_t spatial_index = (std::numeric_limits<uint32_t>::max)();
 	uint32_t spatial_end = 0; // Half-open leaf range in depth-first order.
 	particle mass_center;
+	// Only the worker owning a task root writes its completed leaf prefix.
+	// The next tree starts with zero progress, even when reusing storage.
+	std::atomic<uint32_t> visited_end{0};
 	node* children[4]{};
 	point leftbottom_corner;
 	point righttop_corner;
@@ -919,7 +920,6 @@ struct quad_tree
 			// ceiling, just as it did for incremental insertion.
 			for (auto p = begin; p != end; ++p)
 				cell.mass_center += *p;
-			cell.mass_center.visited = begin->visited;
 			return;
 		}
 
@@ -973,9 +973,24 @@ struct quad_tree
 			build(*root_node, particles.data(), particles.data() + particles.size(), 0);
 	}
 
-	inline void draw(int draw_level, const point& center, current_float_t side_size, float points_size, float value_decrimemnt,
-		draw_type::dt type = draw_type::dt::density, bool extra_flare = false, bool edge_drawer = false, bool draw_points = false, bool extended_draw = false)
+	// Drawing visits nodes in the same depth-first order as gravity_tree::append.
+	// A completed prefix cannot spill into the next disjoint task's leaf range.
+	struct visit_cursor
 	{
+		uint32_t end = 0;
+
+		bool advance(const node& cell)
+		{
+			end = (std::max)(end, cell.visited_end.load(std::memory_order_relaxed));
+			return cell.spatial_end != 0 && cell.spatial_end <= end;
+		}
+	};
+
+	inline void draw(int draw_level, const point& center, current_float_t side_size, float points_size, float value_decrimemnt,
+		draw_type::dt type = draw_type::dt::density, bool extra_flare = false, bool edge_drawer = false, bool draw_points = false, bool extended_draw = false,
+		bool show_visits = false)
+	{
+		visit_cursor visits;
 		std::vector<pair<node*, int>> cur_nodes;
 		cur_nodes.reserve(1000);
 		pair<node*, int> cur_node = {root_node , 0};
@@ -986,6 +1001,7 @@ struct quad_tree
 		{
 			if (cur_node.first)
 			{
+				const bool visited = show_visits && visits.advance(*cur_node.first);
 				if (cur_node.second < draw_level && cur_node.first->particles_count_in_subtrees)
 				{
 					for (node* child : cur_node.first->children)
@@ -996,7 +1012,6 @@ struct quad_tree
 				{
 					const auto& p = cur_node.first->mass_center;
 					current_float_t particle_value = 0;
-					bool visited = p.visited;
 					auto position = (p.position * relative_size + center);
 					switch (type)
 					{
@@ -1189,7 +1204,7 @@ struct grav_eq_processor
 		return result;
 	}
 
-	void iterate_subtree(const node* root)
+	void iterate_subtree(node* root, bool track_visits)
 	{
 		const auto& grid = spatial_neighbors;
 		uint32_t i = root->spatial_index;
@@ -1200,12 +1215,17 @@ struct grav_eq_processor
 			grid.gravity.force_batch(grid.particle_nodes.data() + i, gravity);
 			for (int lane = 0; lane < width; ++lane)
 				next_particles[i + lane] = iterate_over_particle(i + lane, gravity[lane], local_time_step);
+			// This is only a display hint. The renderer never reads next_particles.
+			if (track_visits)
+				root->visited_end.store(i + width, std::memory_order_relaxed);
 		}
 		for (; i < root->spatial_end; ++i)
 		{
 			const point gravity = grid.gravity.force(grid.particle_nodes[i]->mass_center);
 			next_particles[i] = iterate_over_particle(i, gravity, local_time_step);
 		}
+		if (track_visits)
+			root->visited_end.store(i, std::memory_order_relaxed);
 	}
 
 	void compute_updates(bool parallel)
@@ -1213,11 +1233,12 @@ struct grav_eq_processor
 		next_particles.resize(spatial_neighbors.particle_nodes.size());
 		if (next_particles.empty())
 			return;
+		const bool track_visits = flickering.load(std::memory_order_relaxed);
 		if (parallel && next_particles.size() >= 512)
 			std::for_each(std::execution::par, _subdivision_roots.begin(), _subdivision_roots.end(),
-				[this](const node* subtree) { iterate_subtree(subtree); });
+				[this, track_visits](node* subtree) { iterate_subtree(subtree, track_visits); });
 		else
-			iterate_subtree(current.root_node);
+			iterate_subtree(current.root_node, track_visits);
 	}
 
 	void integrate(bool parallel)
@@ -1232,7 +1253,6 @@ struct grav_eq_processor
 		// in spatial order, independent of which thread finished first.
 		const auto lower = buffer.root_node->leftbottom_corner;
 		const auto upper = buffer.root_node->righttop_corner;
-		const bool visited = flickering.load();
 		size_t count = 0;
 		for (auto& p : next_particles)
 		{
@@ -1256,7 +1276,6 @@ struct grav_eq_processor
 						wrapped += range;
 					p.position[axis] = lower[axis] + wrapped;
 				}
-			p.visited = visited;
 			if (&p != &next_particles[count])
 				next_particles[count] = p;
 			++count;
