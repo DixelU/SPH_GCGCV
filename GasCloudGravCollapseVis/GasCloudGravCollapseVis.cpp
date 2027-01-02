@@ -3157,7 +3157,7 @@ struct SPHAdapter : FieldAdapter
 		const uint32_t y_end = past_last_intersecting_cell(
 			clipped_righttop[1], 1);
 
-		const auto samples = gep->spatial_neighbors.sample_field_grid(
+		const auto samples = gep->rendered_field.sample_field_grid(
 			draw_type,
 			sample_depth,
 			x_begin,
@@ -3273,16 +3273,7 @@ void OnSelectPropList(int ID)
 }
 void Pause()
 {
-	SPH_Adapter_ptr->gep->is_paused ^= true;
-	switch (SPH_Adapter_ptr->gep->is_paused)
-	{
-		case true:
-			SPH_Adapter_ptr->gep->pause.lock();
-			break;
-		case false:
-			SPH_Adapter_ptr->gep->pause.unlock();
-			break;
-	}
+	SPH_Adapter_ptr->gep->toggle_pause();
 }
 
 ButtonSettings* BS_List_Black_Small = new ButtonSettings(System_White, 0, 0, 100, 10, 1, 0, 0, 0xFFEFDFFF, 0x00003F7F, 0x7F7F7FFF);
@@ -3311,6 +3302,27 @@ void Init()
 /////////////END OF USE////////////////
 ///////////////////////////////////////
 
+constexpr current_float_t cloud_size = 100.f;
+constexpr int cloud_candidates = 200000;
+
+vector<particle> MakeRotatingCloud(int candidates)
+{
+	constexpr current_float_t radius = cloud_size / 2.5f;
+	vector<particle> particles;
+	particles.reserve(candidates);
+	for (int i = 0; i < candidates; i++)
+	{
+		const auto sign = (rand() & 1 ? -1 : 1);
+		point p{std::abs(RANDFLOAT(radius)) * sign, RANDFLOAT(radius)};
+		if (p.get_norm() > radius)
+			continue;
+		particles.emplace_back(
+			p * 0.75f, 0.1f * point{-p[1], p[0]}, point{0.f, 0.f},
+			10000.f + RANDFLOAT(15), 1.f, 0.01f, 1);
+	}
+	return particles;
+}
+
 void onTimer(int v);
 void mDisplay()
 {
@@ -3319,33 +3331,9 @@ void mDisplay()
 	{
 		FIRSTBOOT = 0;
 
-		constexpr current_float_t size = 100;
-		constexpr current_float_t size_fraction = 2.5;
-		constexpr current_float_t initial_rotation_fraction = 0.1f;
-		constexpr int amount = 200000;
-		vector<particle> vec;
-
-		for (int i = 0; i < amount; i++)
-		{
-			auto t = (rand() & 1 ? -1 : 1);
-			point temp{std::abs(RANDFLOAT(size / size_fraction)) * t, RANDFLOAT(size / size_fraction)};
-			auto norma = temp.get_norm();
-			if (norma > size / size_fraction)
-				continue;
-
-			vec.push_back(particle(
-				temp * 0.75,
-				initial_rotation_fraction * point{-temp[1], temp[0]},
-				{0,0},
-				10000 + RANDFLOAT(15),
-				1, 0.01, 1
-			));
-		}
-
-		SPH_Adapter_ptr->gep = new grav_eq_processor(vec, size);
-
+		static grav_eq_processor simulation(MakeRotatingCloud(cloud_candidates), cloud_size);
+		SPH_Adapter_ptr->gep = &simulation;
 		SPH_Adapter_ptr->gep->start_threads();
-		Pause();
 
 		WH = new WindowsHandler();
 		Init();
@@ -3436,7 +3424,7 @@ void mKey(BYTE k, int x, int y)
 				SPH_Adapter_ptr->edge_drawer ^= true;
 				break;
 			case 'q':
-				SPH_Adapter_ptr->gep->flickering ^= true;
+				SPH_Adapter_ptr->gep->flickering = !SPH_Adapter_ptr->gep->flickering.load();
 				break;
 			case 'v':
 				SPH_Adapter_ptr->point_drawer ^= true;
@@ -3511,11 +3499,9 @@ HeadlessSimulationStats CollectSimulationStats(quad_tree& tree)
 		pending.pop_back();
 		if (current_node->particles_count_in_subtrees)
 		{
-			for (node::positioning position = node::leftbottom; position < node::null; ((int&)position)++)
-			{
-				if (node* child = current_node->get(position))
+			for (node* child : current_node->children)
+				if (child)
 					pending.push_back(child);
-			}
 			continue;
 		}
 		const particle& current_particle = current_node->mass_center;
@@ -3574,7 +3560,6 @@ int RunHeadlessSimulation(int requested_steps, unsigned int seed)
 	}
 
 	grav_eq_processor processor(particles, size);
-	grav_eq_iteration_buffers iteration_buffers;
 	const HeadlessSimulationStats initial = CollectSimulationStats(processor.current);
 	const int report_interval = (std::max)(requested_steps / 10, 1);
 	printf(
@@ -3592,15 +3577,9 @@ int RunHeadlessSimulation(int requested_steps, unsigned int seed)
 	for (int step = 0; step < requested_steps; step++)
 	{
 		processor.prepare_iteration();
-		processor.local_time_step = (std::max)(
-			(std::min)(processor.current.root_node->mass_center.cfl_time, processor.time_step),
-			(current_float_t)1e-8f);
-		processor.iterate_subtree(
-			processor.current.root_node,
-			iteration_buffers);
-		processor.current.clear();
-		processor.current.swap(processor.buffer);
-		processor.total_time += processor.local_time_step;
+		processor.choose_time_step(1e-8f);
+		processor.integrate(false);
+		processor.finish_iteration();
 
 		if ((step + 1) % report_interval == 0 || step + 1 == requested_steps)
 		{
@@ -3618,7 +3597,7 @@ int RunHeadlessSimulation(int requested_steps, unsigned int seed)
 				stats.momentum[0],
 				stats.momentum[1],
 				stats.finite ? 1 : 0);
-			if (!stats.finite || stats.particles == 0 || stats.max_speed > 1e6f)
+			if (!stats.finite || stats.particles == 0 || stats.max_speed > 1e6f || processor.rejected_particles)
 				return 1;
 		}
 	}
@@ -3649,7 +3628,6 @@ int RunPreparationBenchmark(
 				1.f);
 
 	grav_eq_processor processor(particles, size);
-	grav_eq_iteration_buffers iteration_buffers;
 	const bool preparation_only = requested_steps <= 0;
 	const int steps = (std::max)(requested_steps, 1);
 	double preparation_ms = 0.;
@@ -3660,16 +3638,14 @@ int RunPreparationBenchmark(
 	{
 		const auto preparation_begin = std::chrono::steady_clock::now();
 		processor.spatial_neighbors.build_neighbor_graph(
-			processor.current.root_node);
+			processor.current.root_node, processor.heat_capacity, processor.polytropic_coef);
 		const auto graph_end = std::chrono::steady_clock::now();
 		processor.build_subdivision_tasks();
 		const auto preparation_end = std::chrono::steady_clock::now();
 		if (!preparation_only)
 		{
-			processor.local_time_step = processor.time_step;
-			processor.iterate_subtree(
-				processor.current.root_node,
-				iteration_buffers);
+			processor.local_time_step = processor.time_step.load();
+			processor.integrate(false);
 		}
 		const auto iteration_end = std::chrono::steady_clock::now();
 
@@ -3684,8 +3660,7 @@ int RunPreparationBenchmark(
 
 		if (!preparation_only)
 		{
-			processor.current.clear();
-			processor.current.swap(processor.buffer);
+			processor.finish_iteration();
 		}
 	}
 
@@ -3700,8 +3675,47 @@ int RunPreparationBenchmark(
 		task_split_ms / steps,
 		iteration_ms / steps,
 		processor._subdivision_roots.size(),
-		processor.spatial_neighbors.neighbors.size());
+		processor.spatial_neighbors.neighbor_count());
 	return 0;
+}
+
+int RunCloudBenchmark(int candidates, int steps, unsigned int seed)
+{
+	srand(seed);
+	grav_eq_processor processor(MakeRotatingCloud(candidates), cloud_size);
+	printf("candidates=%d steps=%d seed=%u hardware_threads=%zu\n",
+		candidates, steps, seed, processor.num_of_threads);
+	double total_ms = 0.;
+	size_t total_particles = 0;
+	for (int step = 0; step < steps; step++)
+	{
+		const auto start = std::chrono::steady_clock::now();
+		processor.prepare_iteration();
+		const auto prepared = std::chrono::steady_clock::now();
+		processor.choose_time_step();
+		processor.compute_updates(true);
+		const auto computed = std::chrono::steady_clock::now();
+		processor.rebuild_tree();
+		processor.finish_iteration();
+		const auto finish = std::chrono::steady_clock::now();
+		const double elapsed = std::chrono::duration<double, std::milli>(finish - start).count();
+		const size_t count = processor.spatial_neighbors.particle_nodes.size();
+		total_ms += elapsed;
+		total_particles += count;
+		printf("step=%d particles=%zu neighbors=%zu dt=%.7g preparation_ms=%.3f "
+			"forces_ms=%.3f rebuild_ms=%.3f step_ms=%.3f\n",
+			step + 1, count, processor.spatial_neighbors.neighbor_count(), processor.local_time_step,
+			std::chrono::duration<double, std::milli>(prepared - start).count(),
+			std::chrono::duration<double, std::milli>(computed - prepared).count(),
+			std::chrono::duration<double, std::milli>(finish - computed).count(), elapsed);
+		fflush(stdout);
+	}
+	const auto stats = CollectSimulationStats(processor.current);
+	printf("mean_ms=%.3f particles_per_s=%.0f remaining=%d rejected=%zu "
+		"rms_r=%.7g max_v=%.7g max_a=%.7g finite=%d\n",
+		total_ms / steps, total_particles * 1000. / total_ms, stats.particles, processor.rejected_particles,
+		stats.rms_radius, stats.max_speed, stats.max_acceleration, stats.finite ? 1 : 0);
+	return stats.finite && stats.particles && !processor.rejected_particles ? 0 : 1;
 }
 
 int RunNumericalSelfTests()
@@ -3791,6 +3805,9 @@ int RunNumericalSelfTests()
 				1.f,
 				0.35f + 0.55f * ((x + 2 * y) % 5),
 				1.f);
+	// Very different supports, an exact cutoff and a particle at the domain edge.
+	subdivision_particles.emplace_back(point{0.f, 0.f}, point{}, point{}, 2.f, 0.001f, 0.5f);
+	subdivision_particles.emplace_back(point{16.f, 0.f}, point{}, point{}, 3.f, 16.f, 3.f);
 	grav_eq_processor subdivision_processor(subdivision_particles, 32.f);
 	subdivision_processor.prepare_iteration();
 	size_t subdivision_particle_total = 0;
@@ -3903,6 +3920,140 @@ int RunNumericalSelfTests()
 		cached_fields_match_brute_force,
 		"cached SPH density and energy match symmetric brute force");
 
+	// The old subdivision could round a child's upper edge below a valid
+	// coordinate after many splits. These differ by one float near that edge.
+	const point deep_position{13.7129669189f, 22.3134975433f};
+	grav_eq_processor deep_tree({
+		particle(deep_position, {}, {}, 2.f, 0.1f, 1.f),
+		particle({deep_position[0], std::nextafter(deep_position[1], 0.f)}, {}, {}, 3.f, 0.1f, 1.f)
+	}, 100.f);
+	deep_tree.prepare_iteration();
+	const auto& deep_leaves = deep_tree.spatial_neighbors.particle_nodes;
+	check(deep_leaves.size() == 2 &&
+		std::all_of(deep_leaves.begin(), deep_leaves.end(), [&](const node* leaf)
+		{
+			const auto& p = leaf->mass_center;
+			return p.mass > 0.f && leaf->leftbottom_corner <= p.position &&
+				p.position <= leaf->righttop_corner && deep_tree.spatial_neighbors.density_at(leaf) > 0.f;
+		}), "adjacent float coordinates remain in two nonempty quadtree leaves");
+
+	// Reference the original pointer walk and opening ratio independently
+	// of the packed tree, including targets with different opening decisions.
+	srand(17);
+	grav_eq_processor cloud(MakeRotatingCloud(1400), cloud_size);
+	cloud.prepare_iteration();
+	const auto& grid = cloud.spatial_neighbors;
+	bool gravity_matches = true;
+	vecnode pending;
+	constexpr size_t width = gravity_tree::batch_size;
+	for (size_t i = 0; i < grid.particle_nodes.size(); i += width)
+	{
+		point batch[width];
+		const size_t lanes = (std::min)(width, grid.particle_nodes.size() - i);
+		if (lanes == width)
+			grid.gravity.force_batch(grid.particle_nodes.data() + i, batch);
+		for (size_t lane = 0; lane < lanes; ++lane)
+		{
+			const auto& target = grid.particle_nodes[i + lane]->mass_center;
+			point reference;
+			pending.push_back(cloud.current.root_node);
+			while (!pending.empty())
+			{
+				const node* cell = pending.back();
+				pending.pop_back();
+				const particle& source = cell->mass_center;
+				const auto delta = source.position - target.position;
+				const auto r2 = delta.get_norm2();
+				if (cell->particles_count_in_subtrees &&
+					(r2 == 0.f || 0.5f * (cell->righttop_corner - cell->leftbottom_corner).get_norm2() / r2 >= 0.05f))
+				{
+					for (auto* child : cell->children)
+						if (child)
+							pending.push_back(child);
+				}
+				else if (r2 >= grav_eq_utils::epsilon * grav_eq_utils::epsilon)
+				{
+					const auto h = (std::max)((target.radius + source.radius) * 0.5f, grav_eq_utils::epsilon);
+					reference += 0.001f * source.mass * delta / std::pow(r2 + h * h, 1.5f);
+				}
+			}
+			const auto tolerance = 2e-5f * (1.f + std::sqrt(reference.get_norm2()));
+			auto matches = [&](point actual)
+			{
+				return (actual - reference).get_norm2() <= tolerance * tolerance;
+			};
+			gravity_matches &= matches(grid.gravity.force(target));
+			if (lanes == width)
+				gravity_matches &= matches(batch[lane]);
+		}
+	}
+	check(gravity_matches, "packed scalar and SIMD gravity match the original Barnes-Hut walk");
+
+	cloud.compute_updates(false);
+	const auto serial = cloud.next_particles;
+	cloud.next_particles.clear();
+	cloud.compute_updates(true);
+	bool same_step = serial.size() == cloud.next_particles.size();
+	for (size_t i = 0; same_step && i < serial.size(); ++i)
+	{
+		const auto& a = serial[i];
+		const auto& b = cloud.next_particles[i];
+		same_step = a.position == b.position && a.velocity == b.velocity &&
+			a.acceleration == b.acceleration && a.mass == b.mass && a.energy == b.energy &&
+			a.radius == b.radius && a.interactions_count == b.interactions_count &&
+			a.cfl_time == b.cfl_time;
+	}
+	check(same_step, "parallel subtrees produce the same particle updates as serial traversal");
+
+	particle approaching_a({-0.25f, 0.f}, {0.5f, 0.f}, {}, 2.f, 1.f, 1.f);
+	particle approaching_b({0.25f, 0.f}, {-0.5f, 0.f}, {}, 3.f, 1.5f, 2.f);
+	grav_eq_processor pair_processor({approaching_a, approaching_b}, 10.f);
+	pair_processor.prepare_iteration();
+	pair_processor.compute_updates(false);
+	const auto& pair_step = pair_processor.next_particles;
+	check(pair_step.size() == 2 &&
+		pair_step[0].interactions_count == 1 && pair_step[1].interactions_count == 1 &&
+		(pair_step[0].mass * pair_step[0].acceleration +
+			pair_step[1].mass * pair_step[1].acceleration).get_norm2() < 1e-8f &&
+		pair_step[0].energy > approaching_b.energy && pair_step[1].energy > approaching_a.energy,
+		"approaching unequal SPH particles conserve momentum and heat up");
+
+	// Exercise the same paused start, publication lock and shutdown as the
+	// viewer without needing an OpenGL context.
+	{
+		grav_eq_processor viewer(MakeRotatingCloud(1200), cloud_size);
+		viewer.start_threads();
+		const node* original_root = viewer.current.root_node;
+		viewer.toggle_pause();
+		bool published = false;
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		while (std::chrono::steady_clock::now() < deadline)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			std::lock_guard guard(viewer.pre_swap);
+			const node* root = viewer.current.root_node;
+			if (root == original_root)
+				continue;
+			viewer.toggle_pause();
+			const auto& frame = viewer.rendered_field;
+			const node* first = root;
+			while (first->particles_count_in_subtrees)
+			{
+				for (int pos = node::rightbottom; pos >= node::leftbottom; --pos)
+					if (first->children[pos])
+					{
+						first = first->children[pos];
+						break;
+					}
+			}
+			published = !frame.particle_nodes.empty() && first == frame.particle_nodes.front() &&
+				frame.particle_nodes.size() == frame.cached_densities.size() &&
+				frame.cached_densities.front() > 0.f;
+			break;
+		}
+		check(published, "viewer publishes the next tree and its sampled field together");
+	}
+
 	particle sampled_particle(
 		{0.f, 0.f},
 		{5.f, -6.f},
@@ -3966,14 +4117,9 @@ int RunNumericalSelfTests()
 	particle inertial_particle(
 		{1.f, 2.f}, {3.f, -4.f}, {0.f, 0.f}, 1.f, 1.f, 1.f);
 	grav_eq_processor inertial_processor({inertial_particle}, 100.f);
-	grav_eq_iteration_buffers iteration_buffers;
 	inertial_processor.prepare_iteration();
 	particle inertial_result = inertial_processor.iterate_over_particle(
-		inertial_processor.current.root_node,
-		iteration_buffers,
-		inertial_processor.heat_capacity,
-		inertial_processor.polytropic_coef,
-		0.01f);
+		0, inertial_processor.spatial_neighbors.gravity.force(inertial_particle), 0.01f);
 	check(
 		nearly_equal(inertial_result.position[0], 1.03f) &&
 		nearly_equal(inertial_result.position[1], 1.96f) &&
@@ -4010,6 +4156,13 @@ int main(int argc, char** argv)
 {
 	if (argc > 1 && std::string(argv[1]) == "--self-test")
 		return RunNumericalSelfTests();
+	if (argc > 1 && std::string(argv[1]) == "--benchmark-cloud")
+	{
+		const int candidates = argc > 2 ? (std::max)(std::atoi(argv[2]), 1) : cloud_candidates;
+		const int steps = argc > 3 ? (std::max)(std::atoi(argv[3]), 1) : 1;
+		const unsigned int seed = argc > 4 ? (unsigned int)std::strtoul(argv[4], nullptr, 10) : 1u;
+		return RunCloudBenchmark(candidates, steps, seed);
+	}
 	if (argc > 1 && std::string(argv[1]) == "--headless")
 	{
 		const int steps = argc > 2 ? (std::max)(std::atoi(argv[2]), 1) : 10000;
